@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#101418">
+  <title>OwnAuth</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="OwnAuth">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <div id="app">
+
+    <!-- Lock / create -->
+    <section id="view-lock" class="view hidden">
+      <div class="lock-box">
+        <div class="logo">OwnAuth</div>
+        <h1 id="lock-title">Create your vault</h1>
+        <p id="lock-hint" class="hint"></p>
+        <form id="lock-form" autocomplete="off">
+          <input id="lock-password" type="password" placeholder="Vault password" autocomplete="new-password" required>
+          <div id="lock-confirm-row" class="hidden">
+            <input id="lock-password2" type="password" placeholder="Repeat password" autocomplete="new-password">
+          </div>
+          <button id="lock-btn" type="submit" class="btn btn-primary">Create vault</button>
+        </form>
+        <p id="lock-error" class="error"></p>
+      </div>
+    </section>
+
+    <!-- Main code list -->
+    <section id="view-main" class="view hidden">
+      <header class="topbar">
+        <div class="logo logo-small">OwnAuth</div>
+        <div class="topbar-actions">
+          <button id="manage-btn" class="btn btn-small">Manage</button>
+          <button id="menu-btn" class="icon-btn" aria-label="Menu">☰</button>
+        </div>
+      </header>
+      <div id="main-tools" class="tools hidden">
+        <input id="search-input" type="search" placeholder="Search accounts…">
+        <select id="sort-select" aria-label="Sort order">
+          <option value="custom">Custom order</option>
+          <option value="name">Sort by name</option>
+        </select>
+      </div>
+      <div id="acct-list"></div>
+      <div id="empty-state" class="empty">
+        <p>No accounts yet.</p>
+        <button id="btn-add-scan" class="btn btn-primary">Scan a QR code</button>
+        <button id="btn-add-paste" class="btn">Paste a code link</button>
+        <button id="btn-add-manual" class="btn">Enter a secret manually</button>
+      </div>
+    </section>
+
+    <!-- Add manual -->
+    <section id="view-add" class="view hidden">
+      <header class="topbar">
+        <button class="icon-btn" id="add-cancel">←</button>
+        <h1 class="page-title">Add account</h1>
+      </header>
+      <form id="add-form" class="form" autocomplete="off">
+        <label>Account name (e.g. you@gmail.com)
+          <input id="f-label" type="text" placeholder="your name or email">
+        </label>
+        <label>Issuer / service (e.g. Google)
+          <input id="f-issuer" type="text" placeholder="Google">
+        </label>
+        <label>Secret (Base32)
+          <input id="f-secret" type="text" placeholder="JBSWY3DPEHPK3PXP" spellcheck="false" autocapitalize="characters">
+        </label>
+        <div class="form-row">
+          <label>Algorithm
+            <select id="f-algorithm">
+              <option>SHA1</option>
+              <option>SHA256</option>
+              <option>SHA512</option>
+            </select>
+          </label>
+          <label>Digits
+            <select id="f-digits">
+              <option>6</option>
+              <option>8</option>
+            </select>
+          </label>
+        </div>
+        <div class="form-row">
+          <label>Refresh (seconds)
+            <input id="f-period" type="number" min="1" value="30">
+          </label>
+          <label>Type
+            <select id="f-type">
+              <option value="totp">Time-based (TOTP)</option>
+              <option value="hotp">Counter-based (HOTP)</option>
+            </select>
+          </label>
+        </div>
+        <label id="f-counter-row" class="hidden">Counter (HOTP)
+          <input id="f-counter" type="number" min="0" value="0">
+        </label>
+        <button type="submit" class="btn btn-primary">Add account</button>
+        <p id="add-error" class="error"></p>
+      </form>
+    </section>
+
+    <!-- Paste / import -->
+    <section id="view-paste" class="view hidden">
+      <header class="topbar">
+        <button class="icon-btn" id="paste-cancel">←</button>
+        <h1 class="page-title">Paste &amp; import</h1>
+      </header>
+      <div class="form">
+        <p class="hint">Paste one or more <code>otpauth://…</code> links (Google Authenticator exports count too), separated by spaces or newlines.</p>
+        <textarea id="paste-area" rows="8" spellcheck="false" placeholder="otpauth://totp/…"></textarea>
+        <button id="paste-import" class="btn btn-primary">Import</button>
+        <p id="paste-result" class="hint"></p>
+      </div>
+    </section>
+
+    <!-- Camera scan -->
+    <section id="view-scan" class="view hidden">
+      <header class="topbar">
+        <button class="icon-btn" id="scan-cancel">←</button>
+        <h1 class="page-title">Scan QR</h1>
+      </header>
+      <div class="scan-wrap">
+        <video id="scan-video" playsinline muted></video>
+        <p id="scan-status" class="hint"></p>
+        <label class="btn file-label">Scan from a picture instead
+          <input id="scan-image" type="file" accept="image/*">
+        </label>
+      </div>
+    </section>
+
+    <!-- Menu -->
+    <section id="view-menu" class="view hidden">
+      <header class="topbar">
+        <button class="icon-btn" id="menu-back">←</button>
+        <h1 class="page-title">Backup &amp; settings</h1>
+      </header>
+      <div class="form">
+        <h2 class="menu-h">Backup</h2>
+        <p class="hint">Encrypted backups can only be opened with the backup password. Keep a copy somewhere safe — this app has no cloud.</p>
+        <button id="menu-export-enc" class="btn btn-primary">Save encrypted backup</button>
+        <button id="menu-import-file" class="btn file-label">Restore from backup file<input type="file" accept="application/json,.json"></button>
+        <h2 class="menu-h">Danger zone</h2>
+        <button id="menu-export-plain" class="btn btn-danger">Export secrets as plain text…</button>
+        <h2 class="menu-h">Accuracy</h2>
+        <p class="hint">TOTP codes depend on your device clock. This check is the ONLY thing in OwnAuth that touches the network, and only when you tap the button.</p>
+        <button id="menu-clock" class="btn">Check clock drift</button>
+        <p id="clock-status" class="hint"></p>
+        <button id="lock-btn-menu" class="btn">Lock now</button>
+      </div>
+    </section>
+
+  </div>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
