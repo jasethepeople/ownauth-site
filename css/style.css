@@ -84,6 +84,10 @@ code { background: var(--card); padding: 1px 5px; border-radius: 5px; }
 .empty { text-align: center; padding: 64px 0 0; color: var(--muted); }
 .empty .btn { max-width: 320px; margin: 10px auto 0; display: block; }
 
+/* add-account bar — always visible in the unlocked main view */
+.add-bar { text-align: center; padding: 18px 0 0; }
+.add-bar .btn { max-width: 320px; margin: 10px auto 0; display: block; }
+
 /* tools */
 .tools { display: flex; gap: 8px; margin-bottom: 10px; }
 .tools input {

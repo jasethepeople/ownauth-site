@@ -3,7 +3,7 @@
  * fully offline after the first load. It never fetches from the network
  * at runtime except to fill the cache with same-origin app files.
  */
-const CACHE = "ownauth-v2";
+const CACHE = "ownauth-v2.1";
 const ASSETS = [
   "./",
   "./index.html",
