@@ -91,6 +91,18 @@ export async function requestRestore(baseUrl, recoveryCode, deviceId) {
   return data; // { blob, device_id, token } — token present when the server rebinds the device
 }
 
+export async function pingServer(baseUrl) {
+  const res = await fetchImpl(baseUrl.replace(/\/+$/, "") + "/health", { method: "GET" });
+  let data = null;
+  try { data = await res.json(); } catch { /* non-JSON */ }
+  if (!res.ok) throw apiError(res, data);
+  return data;
+}
+
+export async function sendTestAlert(baseUrl, token) {
+  return postJson(baseUrl, "/test-alert", {}, token);
+}
+
 /* ---------- queued upload with quiet retry/backoff ---------- */
 const DEBOUNCE_MS = 5000;
 const BACKOFF_MS = [5000, 10000, 20000, 40000, 80000, 160000, 320000, 600000];
@@ -128,11 +140,15 @@ export async function flushBackupQueue() {
     pendingReasons.clear();
     settings.lastBackupAt = Date.now();
     settings.lastBackupStatus = "ok";
+    settings.serverReachable = true;
+    settings.lastHealthAt = Date.now();
     saveBackupSettings(settings);
   } catch {
     inFlight = false;
     attempts += 1;
     settings.lastBackupStatus = "queued";
+    settings.serverReachable = false;
+    settings.lastHealthAt = Date.now();
     settings.lastBackupErrorAt = Date.now();
     saveBackupSettings(settings);
     if (attempts <= BACKOFF_MS.length) {

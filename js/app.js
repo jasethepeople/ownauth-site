@@ -11,8 +11,12 @@ import { checkClockDrift } from "./clockcheck.js";
 import {
   cancelPendingBackup, flushBackupQueue, generateRecoveryCode, hashRecoveryCode,
   isValidRecoveryCode, loadBackupSettings, normalizeRecoveryCode, pairDevice,
-  queueBackup, requestRestore, saveBackupSettings,
+  pingServer, queueBackup, requestRestore, saveBackupSettings, sendTestAlert,
 } from "./backup.js";
+import { combineShares, isShare } from "./shamir.js";
+import { parseEnrollmentText, recoveryCodeFromScan } from "./enroll.js";
+import { buildRecoveryKit, kitQrSvg } from "./recovery-kit.js";
+import { mainViewState } from "./main-view.js";
 import "./vendor/jsQR.js";
 const jsQR = globalThis.jsQR; // UMD bundle attaches itself to globalThis when loaded as an ES module
 
@@ -255,7 +259,9 @@ async function tick() {
 function renderList() {
   const listEl = $("acct-list");
   listEl.textContent = "";
-  $("empty-state").classList.toggle("hidden", accounts.length !== 0);
+  const mv = mainViewState(accounts.length);
+  $("empty-state").classList.toggle("hidden", mv.emptyStateHidden);
+  $("main-add").classList.toggle("hidden", mv.addControlsHidden);
   $("main-tools").classList.toggle("hidden", accounts.length === 0);
   $("manage-btn").textContent = manageMode ? "Done" : "Manage";
   for (const a of visibleAccounts()) {
@@ -461,10 +467,21 @@ async function onPasteImport() {
 }
 
 /* ---------- camera scanning ---------- */
+function scanFallback(reason) {
+  stopScan();
+  const msg = reason || "The scan did not produce an account. Use paste or manual entry.";
+  $("scan-status").textContent = msg;
+  $("scan-fallback-reason").textContent = msg;
+  $("scan-fallback").classList.remove("hidden");
+}
+
 function openScan() {
+  $("scan-fallback").classList.add("hidden");
   show("view-scan");
   $("scan-status").textContent = "Starting camera…";
-  startScan().catch((e) => { $("scan-status").textContent = "Camera unavailable: " + e.message; });
+  startScan().catch((e) => {
+    scanFallback("Camera unavailable: " + e.message + ". Use paste or manual entry.");
+  });
 }
 async function startScan() {
   const video = $("scan-video");
@@ -506,26 +523,21 @@ function stopScan() {
   if (video) video.srcObject = null;
 }
 async function handleScanned(data) {
-  try {
-    if (data.startsWith("otpauth-migration://")) {
-      stopScan();
-      const parsedList = decodeMigrationUri(data);
-      if (!parsedList.length) { $("scan-status").textContent = "That QR code contained no accounts."; return true; }
-      const added = await addMany(parsedList);
-      if (added) { toast(`Added ${added} account${added === 1 ? "" : "s"}`); enterMain(); }
-      else { toast("Those accounts are already in your vault"); show("view-main"); }
-      return true;
-    }
-    const parsed = parseOtpauthUri(data);
-    stopScan();
-    const added = await addMany([parsed]);
-    if (added) { toast("Account added"); enterMain(); }
-    else { toast("Already in vault"); show("view-main"); }
+  const result = parseEnrollmentText(data);
+  if (!result.ok) {
+    scanFallback(result.reason);
     return true;
-  } catch {
-    $("scan-status").textContent = "Not an authenticator QR code — keep scanning…";
-    return false;
   }
+  stopScan();
+  const added = await addMany(result.accounts);
+  if (added) {
+    toast(`Added ${added} account${added === 1 ? "" : "s"}`);
+    enterMain();
+  } else {
+    toast("Already in vault");
+    show("view-main");
+  }
+  return true;
 }
 function scanFromImage(file) {
   const img = new Image();
@@ -537,7 +549,7 @@ function scanFromImage(file) {
     const data = ctx.getImageData(0, 0, canvas.width, canvas.height);
     const code = jsQR(data.data, data.width, data.height);
     if (code && code.data) await handleScanned(code.data);
-    else toast("No QR code found in that image");
+    else scanFallback("No QR code found in that image. Use paste or manual entry.");
     URL.revokeObjectURL(img.src);
   };
   img.src = URL.createObjectURL(file);
@@ -637,47 +649,90 @@ function fmtWhen(ts) {
 function renderBackupStatus() {
   const s = loadBackupSettings();
   const out = $("bkp-status");
+  const last = s.lastBackupAt ? fmtWhen(s.lastBackupAt) : "never";
+  const reach = s.serverReachable === true
+    ? "reachable"
+    : s.serverReachable === false
+      ? `unreachable${s.lastHealthAt ? " (checked " + fmtWhen(s.lastHealthAt) + ")" : ""}`
+      : "not checked yet";
   if (!s.token) {
     out.textContent = "Not paired yet. Run the pairing command on your server, then tap Pair this device.";
   } else if (!s.enabled) {
-    out.textContent = "Paired, but automatic backup is off.";
+    out.textContent = `Paired, automatic backup is off. Last successful backup: ${last}. Server: ${reach}.`;
   } else if (s.lastBackupStatus === "queued") {
-    out.textContent = `Waiting to reach your server — will retry quietly. Last success: ${fmtWhen(s.lastBackupAt) || "never"}.`;
+    out.textContent = `Last successful backup: ${last}. Server: ${reach}. Waiting to reach it — retrying quietly.`;
   } else if (s.lastBackupAt) {
-    out.textContent = `Last backup: ${fmtWhen(s.lastBackupAt)}.`;
+    out.textContent = `Last successful backup: ${last}. Server: ${reach}.`;
   } else {
-    out.textContent = "Paired. First backup will happen after the next change.";
+    out.textContent = `Paired. No successful backup yet. Server: ${reach}.`;
   }
   $("bkp-enabled").checked = !!s.enabled;
   $("bkp-url").value = s.url || "";
 }
 
-async function onPairDevice() {
+async function refreshBackupHealth() {
   const s = loadBackupSettings();
-  const res = await modal({
-    title: "Pair this device",
-    body: "Step 1: on your server, run the pairing command (see your OwnAuth notes). It prints a pairing code valid for 10 minutes.",
-    inputs: [
-      { name: "url", label: "Backup server URL", value: s.url || "", placeholder: "your-server:8940" },
-      { name: "code", label: "Pairing code", placeholder: "XXXXX-XXXXX" },
-    ],
-    buttons: [{ label: "Cancel", value: "cancel" }, { label: "Next", value: "ok", primary: true }],
-  });
-  if (res.clicked !== "ok") return;
-  const url = res.values.url.trim().replace(/\/+$/, "");
-  if (!url) { toast("Enter your server URL first"); return; }
-  if (!res.values.code.trim()) { toast("Enter the pairing code"); return; }
-  const code = generateRecoveryCode();
-  const hash = await hashRecoveryCode(code);
-  await modal({
-    title: "Your recovery code",
-    body: "Write this down and keep it with your important papers. It is shown only this once and is needed to restore your accounts on a new phone.",
-    inputs: [{ name: "recovery", label: "Recovery code — copy it now", value: code }],
-    buttons: [{ label: "I wrote it down", value: "ok", primary: true }],
-  });
+  if (!s.url) return;
   try {
-    const paired = await pairDevice(url, res.values.code, hash);
-    saveBackupSettings({ ...s, url, enabled: true, device_id: paired.device_id, token: paired.token, recovery_hash: hash, lastBackupStatus: "" });
+    await pingServer(s.url);
+    const cur = loadBackupSettings();
+    cur.serverReachable = true;
+    cur.lastHealthAt = Date.now();
+    saveBackupSettings(cur);
+  } catch {
+    const cur = loadBackupSettings();
+    cur.serverReachable = false;
+    cur.lastHealthAt = Date.now();
+    saveBackupSettings(cur);
+  }
+  renderBackupStatus();
+}
+
+async function onTestAlert() {
+  const s = loadBackupSettings();
+  if (!s.url || !s.token) { toast("Pair this device first"); return; }
+  try {
+    await sendTestAlert(s.url, s.token);
+    const cur = loadBackupSettings();
+    cur.serverReachable = true;
+    cur.lastHealthAt = Date.now();
+    saveBackupSettings(cur);
+    renderBackupStatus();
+    toast("Test alert dispatched — check your alert channel");
+  } catch {
+    const cur = loadBackupSettings();
+    cur.serverReachable = false;
+    cur.lastHealthAt = Date.now();
+    saveBackupSettings(cur);
+    renderBackupStatus();
+    toast("Could not reach the server to send a test alert");
+  }
+}
+
+let pendingPair = null;
+
+function showRecoveryKit(code) {
+  const kit = buildRecoveryKit(code);
+  const img = document.createElement("img");
+  img.alt = "Recovery code QR";
+  img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(kitQrSvg(kit.code));
+  $("kit-qr").replaceChildren(img);
+  $("kit-code").textContent = kit.code;
+  $("kit-shares").textContent = kit.shares.join("\n");
+  show("view-kit");
+}
+
+async function completePairing() {
+  if (!pendingPair) return;
+  const { url, pairingCode, recoveryHash } = pendingPair;
+  pendingPair = null;
+  try {
+    const paired = await pairDevice(url, pairingCode, recoveryHash);
+    saveBackupSettings({
+      ...loadBackupSettings(), url, enabled: true,
+      device_id: paired.device_id, token: paired.token,
+      recovery_hash: recoveryHash, lastBackupStatus: "",
+    });
     renderBackupStatus();
     toast("Paired — automatic backup is on");
     queueBackup("pair");
@@ -692,6 +747,37 @@ async function onPairDevice() {
   }
 }
 
+async function onPairDevice() {
+  const s = loadBackupSettings();
+  const res = await modal({
+    title: "Pair this device",
+    body: "Step 1: on your server, run the pairing command. It prints a pairing code valid for 10 minutes.",
+    inputs: [
+      { name: "url", label: "Backup server URL", value: s.url || "", placeholder: "your-server:8940" },
+      { name: "code", label: "Pairing code", placeholder: "XXXXX-XXXXX" },
+    ],
+    buttons: [{ label: "Cancel", value: "cancel" }, { label: "Next", value: "ok", primary: true }],
+  });
+  if (res.clicked !== "ok") return;
+  const url = res.values.url.trim().replace(/\/+$/, "");
+  if (!url) { toast("Enter your server URL first"); return; }
+  if (!res.values.code.trim()) { toast("Enter the pairing code"); return; }
+  const code = generateRecoveryCode();
+  const hash = await hashRecoveryCode(code);
+  const res2 = await modal({
+    title: "Your recovery code",
+    body: "Write this down and keep it with your important papers. It is shown only this once. Optional: print a recovery kit with a QR code and a 2-of-3 split of this code.",
+    inputs: [{ name: "recovery", label: "Recovery code — copy it now", value: code }],
+    buttons: [
+      { label: "I wrote it down", value: "ok", primary: true },
+      { label: "Print recovery kit", value: "kit" },
+    ],
+  });
+  pendingPair = { url, pairingCode: res.values.code, recoveryHash: hash };
+  if (res2.clicked === "kit") { showRecoveryKit(code); return; }
+  await completePairing();
+}
+
 async function onRestoreFromServer() {
   const s = loadBackupSettings();
   const res = await modal({
@@ -699,14 +785,24 @@ async function onRestoreFromServer() {
     warn: "This replaces the accounts on this device with the ones from your backup.",
     inputs: [
       { name: "url", label: "Backup server URL", value: s.url || "", placeholder: "your-server:8940" },
-      { name: "code", label: "Recovery code", placeholder: "XXXX-XXXX-XXXX-XXXX" },
+      { name: "code", label: "Recovery code OR share 1", placeholder: "XXXX-XXXX-XXXX-XXXX or OA1-1-…" },
+      { name: "share2", label: "Share 2 (only if using shares)", placeholder: "OA1-2-…" },
       { name: "password", label: "Vault password (the one the backup was made with)", type: "password" },
     ],
     buttons: [{ label: "Cancel", value: "cancel" }, { label: "Restore", value: "ok", danger: true, primary: true }],
   });
   if (res.clicked !== "ok") return;
   const url = res.values.url.trim().replace(/\/+$/, "");
-  const code = normalizeRecoveryCode(res.values.code);
+  const raw1 = res.values.code.trim();
+  let code;
+  if (isShare(raw1)) {
+    const raw2 = res.values.share2.trim();
+    if (!isShare(raw2)) { toast("Enter a second recovery share (OA1-…)"); return; }
+    try { code = combineShares(raw1, raw2); }
+    catch { toast("Those shares could not be combined"); return; }
+  } else {
+    code = normalizeRecoveryCode(recoveryCodeFromScan(raw1) || raw1);
+  }
   if (!isValidRecoveryCode(code)) { toast("That recovery code does not look right"); return; }
   let data;
   try {
@@ -800,7 +896,14 @@ function wire() {
   });
   $("manage-btn").onclick = () => { manageMode = !manageMode; renderList(); };
   $("lock-btn-menu").onclick = lockNow;
-  $("menu-btn").onclick = () => { renderBackupStatus(); show("view-menu"); };
+  $("menu-btn").onclick = () => { renderBackupStatus(); refreshBackupHealth(); show("view-menu"); };
+  $("scan-fallback-paste").onclick = () => { $("scan-fallback").classList.add("hidden"); openPaste(); };
+  $("scan-fallback-manual").onclick = () => { $("scan-fallback").classList.add("hidden"); openAddManual(); };
+  $("kit-print").onclick = () => window.print();
+  $("kit-done").onclick = () => { show("view-main"); completePairing(); };
+  $("kit-cancel").onclick = () => { pendingPair = null; enterMain(); };
+  $("kit-back").onclick = () => { pendingPair = null; enterMain(); };
+  $("bkp-test-alert").onclick = onTestAlert;
   $("menu-back").onclick = enterMain;
   $("bkp-enabled").addEventListener("change", onBackupToggle);
   $("bkp-url").addEventListener("change", () => {

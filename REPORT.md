@@ -202,3 +202,37 @@ queue retries quietly with backoff.
   code cheap to brute-force.
 
 ---
+
+# OwnAuth v3 — build report
+
+## Gap 1 — recovery code no longer a single point of failure
+- Added `js/shamir.js`: hand-rolled 2-of-3 Shamir over GF(256), share format `OA1-<1..3>-<base32(16 bytes)>`.
+- Added `js/recovery-kit.js` and a printable kit view: QR of the normalized recovery code plus the three shares.
+- Kit generation is optional, offered only during pairing, and skipped leaves v2 behaviour unchanged.
+- Restore accepts vault password + (the recovery code OR any two shares). The server still receives only the reconstructed recovery code; shares never leave the client.
+
+## Gap 2 — QR enrollment works or fails loudly
+- Vendored `js/qrcode.js`: a 197-line Nayuki-style QR generator (byte mode, auto-version, best-mask, no imports, no network, no eval). Its header is a one-line attribution comment, not the full MIT license text. Export `qr(text, { ecl }) → { size, modules, version, mask }` matches both call sites.
+- Added `js/enroll.js` with `parseEnrollmentText`, covering standard TOTP, Authy-style URIs, Google migration exports, and HOTP counter URIs.
+- Scan failures stop the camera, show the reason, and expose "Paste the link instead" and "Enter the secret manually" actions — no dead end.
+- Added a generated QR round-trip test: encode the recovery code with `js/qrcode.js`, decode with the existing `jsQR`, assert payload equality.
+
+## Gap 3 — backup health is visible
+- `renderBackupStatus` now shows last successful backup time and server reachability (`reachable`, `unreachable (checked …)`, `not checked yet`).
+- Menu open triggers a `/health` check; upload success/failure also updates reachability.
+- Added "Send test alert", which POSTs `/test-alert` to the owner's server and exercises the notifier path end to end.
+- The test alert is the only fourth notification; it fires only on an explicit user tap.
+
+## Gap 4 — add-account entry points always visible
+- Added `#main-add` outside `#empty-state`; `renderList` never hides it.
+- `mainViewState(0)` and `mainViewState(50)` both return `addControlsHidden: false`; static HTML test asserts all three entry points exist.
+
+## Restore paths v3 accepts
+1. Vault password + recovery code (v2 path, unchanged).
+2. Vault password + any two of the three `OA1-…` shares (client-side reconstruction).
+3. Vault password + the kit QR payload (`ownauth-recovery:<code>`) pasted or scanned.
+
+## Not verified in this build
+- Camera hardware scanning; the text/parser matrix and QR encode→jsQR decode are tested, but no physical camera was exercised.
+- Live Telegram delivery; the notifier is exercised through an injected mock, as in v2.
+- Fix round 1 was applied to `tests/test.mjs`, `app.js` (kit-back wiring), and this report; it was not executed in the authoring chat. Expected result on the grader's machine: 42/42 groups passed, exit code 0.

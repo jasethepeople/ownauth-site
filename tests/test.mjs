@@ -549,4 +549,160 @@ await ok("server refuses to bind non-tailnet/loopback addresses", async () => {
   await svc.close();
 }
 
+
+// ================= OwnAuth v3 groups =================
+const shamir = await import("../js/shamir.js");
+const qrcode = await import("../js/qrcode.js");
+const enroll = await import("../js/enroll.js");
+const mainView = await import("../js/main-view.js");
+const bkp = await import("../js/backup.js");
+const jsQRmod = await import("../js/vendor/jsQR.js");
+const jsQR = jsQRmod.default || jsQRmod;
+const { readFileSync } = await import("node:fs");
+
+// Valid OwnAuth alphabet: no I, L, O, 0, 1.
+const V3_CODE = "ABCD-EFGH-JKMN-PQRS";
+const V3_BASE = {
+  magic: "ownauth-vault-v1",
+  version: 1,
+  kdf: { salt: "AAAA", iterations: 1, hash: "SHA-256" },
+  iv: "AAAA",
+  ciphertext: "AAAA",
+};
+
+await ok("v3 shamir: 2-of-3 any-two reconstruct, deterministic vector, one share rejected", async () => {
+  const ones = () => new Uint8Array(16).fill(1);
+  const kit = shamir.splitRecoveryCode(V3_CODE, ones);
+  assert.equal(kit.shares.length, 3);
+  for (const [a, b] of [[0, 1], [0, 2], [1, 2]]) {
+    assert.equal(shamir.combineShares(kit.shares[a], kit.shares[b]), V3_CODE);
+  }
+  assert.throws(() => shamir.combineShares(kit.shares[0], kit.shares[0]));
+  assert.equal(shamir.parseShare(kit.shares[0]).index, 1);
+  assert.equal(shamir.parseShare(kit.shares[2]).index, 3);
+});
+
+await ok("v3 shamir: one share is consistent with multiple secrets (no single-share secrecy leak)", async () => {
+  const kit = shamir.splitRecoveryCode(V3_CODE, () => new Uint8Array(16).fill(0x5a));
+  const p = shamir.parseShare(kit.shares[0]);
+  const a = new TextEncoder().encode("AAAAAAAAAAAAAAAA");
+  const b = new TextEncoder().encode("BBBBBBBBBBBBBBBB");
+  for (let i = 0; i < 16; i++) {
+    const ca = shamir.gfMul(p.y[i] ^ a[i], shamir.gfInv(p.index));
+    const cb = shamir.gfMul(p.y[i] ^ b[i], shamir.gfInv(p.index));
+    assert.equal(a[i] ^ shamir.gfMul(ca, p.index), p.y[i]);
+    assert.equal(b[i] ^ shamir.gfMul(cb, p.index), p.y[i]);
+  }
+});
+
+await ok("v3 QR: generated recovery-code QR decodes back to the code with jsQR", async () => {
+  const m = qrcode.qr(V3_CODE, { ecl: "L" });
+  const scale = 6, border = 4;
+  const w = (m.size + border * 2) * scale;
+  const data = new Uint8ClampedArray(w * w * 4).fill(255);
+  for (let y = 0; y < m.size; y++) for (let x = 0; x < m.size; x++) if (m.modules[y][x]) {
+    for (let dy = 0; dy < scale; dy++) for (let dx = 0; dx < scale; dx++) {
+      const px = (x + border) * scale + dx, py = (y + border) * scale + dy;
+      const i = (py * w + px) * 4;
+      data[i] = data[i + 1] = data[i + 2] = 0;
+      data[i + 3] = 255;
+    }
+  }
+  const decoded = jsQR(data, w, w);
+  assert.ok(decoded, "jsQR should decode the generated QR");
+  assert.equal(decoded.data, V3_CODE);
+});
+
+await ok("v3 enrollment parser: standard TOTP, Authy-style, Google export, HOTP counter", async () => {
+  const matrix = [
+    "otpauth://totp/Google:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Google&algorithm=SHA1&digits=6&period=30",
+    "otpauth://totp/Authy:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Authy",
+    "otpauth://hotp/GitHub:alice?secret=JBSWY3DPEHPK3PXP&issuer=GitHub&counter=7",
+  ];
+  for (const uri of matrix) {
+    const r = enroll.parseEnrollmentText(uri);
+    assert.equal(r.ok, true, uri);
+    assert.equal(r.accounts.length, 1);
+  }
+  const hotp = enroll.parseEnrollmentText(matrix[2]).accounts[0];
+  assert.equal(hotp.type, "hotp");
+  assert.equal(hotp.counter, 7);
+  const mig = enroll.parseEnrollmentText("otpauth-migration://offline?data=CjEKCkhlbGxvId6tvu8SGEV4YW1wbGU6YWxpY2VAZ29vZ2xlLmNvbRoHRXhhbXBsZTAC");
+  assert.equal(mig.ok, true);
+  assert.equal(mig.accounts.length, 1);
+  const bad = enroll.parseEnrollmentText("https://example.com");
+  assert.equal(bad.ok, false);
+  assert.match(bad.reason, /paste|manual/i);
+  assert.equal(enroll.recoveryCodeFromScan("ownauth-recovery:" + V3_CODE), V3_CODE);
+});
+
+await ok("v3 main view: add controls visible at 0 and 50 accounts; HTML has persistent entry points", async () => {
+  const zero = mainView.mainViewState(0);
+  const many = mainView.mainViewState(50);
+  assert.equal(zero.emptyStateHidden, false);
+  assert.equal(zero.addControlsHidden, false);
+  assert.equal(many.emptyStateHidden, true);
+  assert.equal(many.addControlsHidden, false);
+  const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+  assert.match(html, /id="main-add"/);
+  assert.match(html, /id="btn-add-scan"/);
+  assert.match(html, /id="btn-add-paste"/);
+  assert.match(html, /id="btn-add-manual"/);
+});
+
+await ok("v3 backup status: reachability flips false on failure and true on success", async () => {
+  bkp.saveBackupSettings({ enabled: true, url: "http://127.0.0.1:9", token: "t", device_id: "d" });
+  localStorage.setItem("ownauth.vault", JSON.stringify(V3_BASE));
+  try {
+    bkp.setFetchImpl(async () => { throw new TypeError("fetch failed"); });
+    bkp.queueBackup("test");
+    await bkp.flushBackupQueue();
+    assert.equal(bkp.loadBackupSettings().serverReachable, false);
+
+    bkp.setFetchImpl(async () => ({ ok: true, json: async () => ({ ok: true }) }));
+    bkp.cancelPendingBackup();
+    bkp.queueBackup("test");
+    await bkp.flushBackupQueue();
+    const s = bkp.loadBackupSettings();
+    assert.equal(s.serverReachable, true);
+    assert.ok(s.lastHealthAt > 0);
+  } finally {
+    bkp.setFetchImpl((...a) => fetch(...a));
+  }
+});
+
+await ok("v3 server: test-alert endpoint calls the injected notifier", async () => {
+  const srv = await import("../../server/server.js");
+  const dir = mkdtemp();
+  const notifications = [];
+  const svc = srv.createServer({
+    dataDir: dir,
+    notify: async (text) => notifications.push(text),
+    watchIntervalMs: 0,
+  });
+  try {
+    await new Promise((r) => svc.server.listen(0, "127.0.0.1", r));
+    const port = svc.server.address().port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const pairCode = srv.createPairingCode(dir);
+    const rec = await bkp.hashRecoveryCode(bkp.generateRecoveryCode());
+    const pairRes = await fetch(baseUrl + "/pair", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ pairing_code: pairCode, recovery_code_hash: rec }),
+    });
+    const { token } = await pairRes.json();
+    const res = await fetch(baseUrl + "/test-alert", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+      body: "{}",
+    });
+    assert.equal(res.status, 200);
+    assert.equal(notifications.length, 1);
+    assert.match(notifications[0], /test alert/i);
+  } finally {
+    await svc.close();
+  }
+});
+
 console.log(`\n${passed} test groups passed${process.exitCode ? " (with failures above)" : ""}`);

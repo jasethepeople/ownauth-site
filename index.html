@@ -53,7 +53,7 @@
       <div id="empty-state" class="empty">
         <p>No accounts yet.</p>
       </div>
-      <div id="add-bar" class="add-bar">
+      <div id="main-add" class="main-add">
         <button id="btn-add-scan" class="btn btn-primary">Scan a QR code</button>
         <button id="btn-add-paste" class="btn">Paste a code link</button>
         <button id="btn-add-manual" class="btn">Enter a secret manually</button>
@@ -136,6 +136,30 @@
         <label class="btn file-label">Scan from a picture instead
           <input id="scan-image" type="file" accept="image/*">
         </label>
+        <div id="scan-fallback" class="scan-fallback hidden">
+          <p id="scan-fallback-reason" class="error"></p>
+          <button id="scan-fallback-paste" class="btn btn-primary">Paste the link instead</button>
+          <button id="scan-fallback-manual" class="btn">Enter the secret manually</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Recovery kit -->
+    <section id="view-kit" class="view hidden">
+      <header class="topbar">
+        <button class="icon-btn" id="kit-back">←</button>
+        <h1 class="page-title">Recovery kit</h1>
+      </header>
+      <div class="form kit">
+        <p class="hint">Print this sheet. The QR contains your recovery code. The three shares are a 2-of-3 split: any two reconstruct the code; one share alone reveals nothing.</p>
+        <div id="kit-qr" class="kit-qr"></div>
+        <p class="kit-label">Recovery code</p>
+        <p id="kit-code" class="kit-code"></p>
+        <p class="kit-label">Recovery shares (2 of 3 required)</p>
+        <pre id="kit-shares" class="kit-shares"></pre>
+        <button id="kit-print" class="btn btn-primary">Print this sheet</button>
+        <button id="kit-done" class="btn">Done — continue pairing</button>
+        <button id="kit-cancel" class="btn btn-danger">Cancel pairing</button>
       </div>
     </section>
 
@@ -158,6 +182,7 @@
         <button id="bkp-pair" class="btn">Pair this device…</button>
         <button id="bkp-restore-cloud" class="btn">Restore from backup server…</button>
         <p id="bkp-status" class="hint"></p>
+        <button id="bkp-test-alert" class="btn">Send test alert</button>
         <h2 class="menu-h">Danger zone</h2>
         <button id="menu-export-plain" class="btn btn-danger">Export secrets as plain text…</button>
         <h2 class="menu-h">Accuracy</h2>
