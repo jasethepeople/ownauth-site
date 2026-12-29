@@ -148,10 +148,18 @@
         <p class="hint">Encrypted backups can only be opened with the backup password. Keep a copy somewhere safe — this app has no cloud.</p>
         <button id="menu-export-enc" class="btn btn-primary">Save encrypted backup</button>
         <button id="menu-import-file" class="btn file-label">Restore from backup file<input type="file" accept="application/json,.json"></button>
+        <h2 class="menu-h">Automatic backup</h2>
+        <p class="hint">Uploads your encrypted vault to your own server whenever it changes. Nothing readable ever leaves this device — the server only holds the locked box. Off until you turn it on.</p>
+        <label class="toggle-row"><input type="checkbox" id="bkp-enabled"> <span>Automatic backup</span></label>
+        <label class="form-label" for="bkp-url">Foundry backup URL</label>
+        <input id="bkp-url" class="text-input" placeholder="your-server:8940" autocomplete="off" spellcheck="false">
+        <button id="bkp-pair" class="btn">Pair this device…</button>
+        <button id="bkp-restore-cloud" class="btn">Restore from backup server…</button>
+        <p id="bkp-status" class="hint"></p>
         <h2 class="menu-h">Danger zone</h2>
         <button id="menu-export-plain" class="btn btn-danger">Export secrets as plain text…</button>
         <h2 class="menu-h">Accuracy</h2>
-        <p class="hint">TOTP codes depend on your device clock. This check is the ONLY thing in OwnAuth that touches the network, and only when you tap the button.</p>
+        <p class="hint">TOTP codes depend on your device clock. This check touches the network only when you tap the button. The other network feature is automatic backup, which only talks to the server you configure above.</p>
         <button id="menu-clock" class="btn">Check clock drift</button>
         <p id="clock-status" class="hint"></p>
         <button id="lock-btn-menu" class="btn">Lock now</button>

@@ -14,7 +14,8 @@ never leave your device.
 - **Encrypted vault**: everything is sealed with AES-256-GCM under a key derived from your password (PBKDF2-SHA-256, 310,000 iterations). The vault auto-locks after 5 minutes of inactivity, and locks whenever the app reloads.
 - **Encrypted backup**: export an encrypted backup file and restore it on any device. A plain-text export exists for migrations and is gated behind a type-"EXPORT" confirmation.
 - **Manage**: search, rename, delete (with confirm), reorder, sort by name.
-- **Clock check**: TOTP only works if your device clock is right. An explicit, manual "Check clock drift" button compares your clock to a network time source. This is the only network touch in the entire app, and it never happens unless you tap that button.
+- **Automatic encrypted backup (optional, off by default)**: after every vault change, the app can quietly upload the already-encrypted vault envelope to a small service on your own server (tailnet-only). Nothing readable ever leaves the device — the server only holds the locked box, and can never decrypt it. If the server is unreachable, uploads queue and retry quietly with backoff.
+- **Clock check**: TOTP only works if your device clock is right. An explicit, manual "Check clock drift" button compares your clock to a network time source. It never happens unless you tap that button. (The only other network feature is automatic backup, below — and it only ever talks to the server you configure.)
 - **Fully offline**: installed as a PWA, every asset is cached by a service worker — codes generate with no connection at all.
 
 ## Run it
@@ -32,21 +33,53 @@ screen". After the first load it runs with airplane mode on.
 To put it on your own hosting, copy the folder as-is (it is all static
 files; there is no build step and no server code).
 
+## Automatic backup to your own server (v2)
+
+OwnAuth can keep an encrypted copy of your vault on a tiny service you run
+on your own machine (the `server/` folder in the repo root — Foundry,
+tailnet-only). Setup:
+
+```sh
+# on your server (first time)
+OWNAUTH_DATA_DIR=/opt/ownauth/data bun server/server.js serve
+# print a pairing code (valid 10 minutes, single use)
+OWNAUTH_DATA_DIR=/opt/ownauth/data bun server/server.js pair
+```
+
+Then on the phone: **Backup & settings → Automatic backup** → enter your
+server URL, tap **Pair this device…**, paste the pairing code, and write
+down the **recovery code** it shows (it is displayed exactly once).
+
+- The phone uploads only the encrypted envelope + a private device token.
+- **Restoring on a new phone**: *Restore from backup server…* → your
+  recovery code + your vault password. Neither alone is enough: the code
+  authorises the server to release the blob, the password decrypts it.
+- The server sends a Telegram alert only when something actually needs
+  you: no backup for 7 days, a restore from a new device, or repeated
+  failed uploads. Configure with `TELEGRAM_BOT_TOKEN` and
+  `TELEGRAM_CHAT_ID` environment variables.
+- Works fully offline when the toggle is off — v1 behaviour, unchanged.
+
+See `REPORT.md` for the security model and test evidence.
+
 ## Tests
 
 ```sh
 bun tests/test.mjs
 ```
 
-17 test groups cover: RFC 4648 base32 vectors; all 18 RFC 6238 test
-vectors (SHA-1/SHA-256/SHA-512 × 6 timestamps); enroll + generate for
-Google, GitHub, and Oracle Cloud enrollment URIs cross-checked against
-pyotp; SHA-256/SHA-512/8-digit generation cross-checked against pyotp;
-Google Authenticator migration decoding (known public vector plus a
-two-account batch built and verified with protoc); vault round-trip, wrong
-password rejection, tampered-ciphertext rejection, plaintext-leak check;
-and a static scan proving no network APIs or remote URLs exist in the app
-source (the manual clock-check endpoint is whitelisted and asserted).
+35 test groups cover the v1 suite (RFC 4648 base32 vectors; all 18 RFC 6238
+test vectors; enroll + generate cross-checked against pyotp for Google,
+GitHub, and Oracle Cloud; SHA-256/SHA-512/8-digit variants; Google
+Authenticator migration decoding verified against protoc-built fixtures;
+vault round-trip, wrong-password and tampered-ciphertext rejection,
+plaintext-leak check; and a static no-network scan) plus 18 new v2 groups
+(recovery-code format and slow-hash verification, server bind guard,
+pairing single-use/expiry, token auth, overwrite protection, restore
+round-trip, wrong-code and wrong-password rejection, restore rate limit,
+store-contains-no-plaintext, the three Telegram alert cases with a mock
+notifier, the quiet offline retry queue, and the end-to-end demo). The
+full output of the last run is in `TEST_OUTPUT.md`.
 
 ## Layout
 
@@ -56,12 +89,16 @@ css/style.css         styles
 js/totp.js            core: base32, HOTP/TOTP, otpauth parsing, GA migration
                       decoding, AES-GCM vault (runs in browser and under Bun)
 js/app.js             UI: lock screen, code list, camera scan, manage, backup
-js/clockcheck.js      the manual clock-drift check (the only network code)
+js/clockcheck.js      the manual clock-drift check
+js/backup.js          optional automatic backup client (the only other network code)
 js/vendor/jsQR.js     bundled QR decoder (MIT), no CDN at runtime
 sw.js                 service worker — cache-first, fully offline
 manifest.webmanifest  PWA manifest
 icons/                app icons
 tests/test.mjs        test suite
+
+The `server/` folder (repo root) holds the Foundry backup service — see
+`server/README.md`.
 ```
 
 ## Security notes
@@ -72,9 +109,17 @@ tests/test.mjs        test suite
   fails decryption with a generic message — no content hints, no oracle.
 - All user-supplied strings reach the DOM via `textContent`, never
   `innerHTML`, so imported labels cannot inject markup.
-- There is no telemetry, no analytics, no fonts or scripts fetched from
-  the network, and no server component. The plain-text export warns that
-  the resulting file contains live secrets.
+- There is no telemetry, no analytics, and no fonts or scripts fetched
+  from the network. In normal use the app touches the network only for
+  the manual clock check and (if you turn it on) automatic backup to the
+  server you configure — never to any third party. The plain-text export
+  warns that the resulting file contains live secrets.
+- Automatic backup is off until you pair it, uploads carry only the
+  encrypted envelope plus a per-device token, and the server stores
+  tokens and recovery codes only as hashes. The device token lives in
+  `localStorage` next to the (already-encrypted) vault envelope; anyone
+  who can read it can already read the envelope, and the token alone
+  cannot decrypt anything or trigger a restore.
 
 There is no password recovery. If you forget the vault password, the data
 is gone — keep an encrypted backup and its password somewhere safe.

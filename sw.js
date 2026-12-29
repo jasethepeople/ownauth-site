@@ -3,7 +3,7 @@
  * fully offline after the first load. It never fetches from the network
  * at runtime except to fill the cache with same-origin app files.
  */
-const CACHE = "ownauth-v1";
+const CACHE = "ownauth-v2";
 const ASSETS = [
   "./",
   "./index.html",
@@ -11,6 +11,7 @@ const ASSETS = [
   "./css/style.css",
   "./js/app.js",
   "./js/totp.js",
+  "./js/backup.js",
   "./js/clockcheck.js",
   "./js/vendor/jsQR.js",
   "./icons/icon-192.png",

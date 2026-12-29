@@ -8,6 +8,11 @@ import {
   randomBytes, resealWithKey, totp, totpRemainingSeconds,
 } from "./totp.js";
 import { checkClockDrift } from "./clockcheck.js";
+import {
+  cancelPendingBackup, flushBackupQueue, generateRecoveryCode, hashRecoveryCode,
+  isValidRecoveryCode, loadBackupSettings, normalizeRecoveryCode, pairDevice,
+  queueBackup, requestRestore, saveBackupSettings,
+} from "./backup.js";
 import "./vendor/jsQR.js";
 const jsQR = globalThis.jsQR; // UMD bundle attaches itself to globalThis when loaded as an ES module
 
@@ -288,6 +293,7 @@ function renderList() {
           currentCodes[a.id] = c;
           a.counter += 1;
           await saveVault();
+          queueBackup("hotp-counter");
           code.textContent = fmt(c);
           await copyText(c);
           toast("Next code copied; counter advanced");
@@ -345,6 +351,7 @@ async function editAccount(a) {
   a.label = res.values.label.trim() || a.label;
   a.issuer = res.values.issuer.trim();
   await saveVault();
+  queueBackup("edit");
   renderList();
 }
 
@@ -357,6 +364,7 @@ async function deleteAccount(a) {
   if (res.clicked !== "ok") return;
   accounts = accounts.filter((x) => x.id !== a.id);
   await saveVault();
+  queueBackup("delete");
   renderList();
   toast("Deleted");
 }
@@ -383,7 +391,7 @@ async function addMany(parsedList) {
     accounts.push(acct);
     added++;
   }
-  if (added > 0) await saveVault();
+  if (added > 0) { await saveVault(); queueBackup("add"); }
   return added;
 }
 
@@ -617,8 +625,139 @@ async function importBackupFile(file) {
     toast(`Merged ${added} new account${added === 1 ? "" : "s"}`);
   } else return;
   await saveVault();
+  queueBackup("file-restore");
   enterMain();
 }
+/* ---------- automatic backup (own server, tailnet) ---------- */
+function fmtWhen(ts) {
+  if (!ts) return "";
+  const d = new Date(ts);
+  return d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+function renderBackupStatus() {
+  const s = loadBackupSettings();
+  const out = $("bkp-status");
+  if (!s.token) {
+    out.textContent = "Not paired yet. Run the pairing command on your server, then tap Pair this device.";
+  } else if (!s.enabled) {
+    out.textContent = "Paired, but automatic backup is off.";
+  } else if (s.lastBackupStatus === "queued") {
+    out.textContent = `Waiting to reach your server — will retry quietly. Last success: ${fmtWhen(s.lastBackupAt) || "never"}.`;
+  } else if (s.lastBackupAt) {
+    out.textContent = `Last backup: ${fmtWhen(s.lastBackupAt)}.`;
+  } else {
+    out.textContent = "Paired. First backup will happen after the next change.";
+  }
+  $("bkp-enabled").checked = !!s.enabled;
+  $("bkp-url").value = s.url || "";
+}
+
+async function onPairDevice() {
+  const s = loadBackupSettings();
+  const res = await modal({
+    title: "Pair this device",
+    body: "Step 1: on your server, run the pairing command (see your OwnAuth notes). It prints a pairing code valid for 10 minutes.",
+    inputs: [
+      { name: "url", label: "Backup server URL", value: s.url || "", placeholder: "your-server:8940" },
+      { name: "code", label: "Pairing code", placeholder: "XXXXX-XXXXX" },
+    ],
+    buttons: [{ label: "Cancel", value: "cancel" }, { label: "Next", value: "ok", primary: true }],
+  });
+  if (res.clicked !== "ok") return;
+  const url = res.values.url.trim().replace(/\/+$/, "");
+  if (!url) { toast("Enter your server URL first"); return; }
+  if (!res.values.code.trim()) { toast("Enter the pairing code"); return; }
+  const code = generateRecoveryCode();
+  const hash = await hashRecoveryCode(code);
+  await modal({
+    title: "Your recovery code",
+    body: "Write this down and keep it with your important papers. It is shown only this once and is needed to restore your accounts on a new phone.",
+    inputs: [{ name: "recovery", label: "Recovery code — copy it now", value: code }],
+    buttons: [{ label: "I wrote it down", value: "ok", primary: true }],
+  });
+  try {
+    const paired = await pairDevice(url, res.values.code, hash);
+    saveBackupSettings({ ...s, url, enabled: true, device_id: paired.device_id, token: paired.token, recovery_hash: hash, lastBackupStatus: "" });
+    renderBackupStatus();
+    toast("Paired — automatic backup is on");
+    queueBackup("pair");
+  } catch (e) {
+    await modal({
+      title: "Pairing failed",
+      body: e && e.message === "invalid or expired pairing code"
+        ? "The server did not accept that pairing code. Codes expire after 10 minutes and work once — generate a fresh one on the server and try again."
+        : "Could not reach the backup server. Check the URL and that you are on your home network, then try again.",
+      buttons: [{ label: "OK", value: "ok", primary: true }],
+    });
+  }
+}
+
+async function onRestoreFromServer() {
+  const s = loadBackupSettings();
+  const res = await modal({
+    title: "Restore from backup server",
+    warn: "This replaces the accounts on this device with the ones from your backup.",
+    inputs: [
+      { name: "url", label: "Backup server URL", value: s.url || "", placeholder: "your-server:8940" },
+      { name: "code", label: "Recovery code", placeholder: "XXXX-XXXX-XXXX-XXXX" },
+      { name: "password", label: "Vault password (the one the backup was made with)", type: "password" },
+    ],
+    buttons: [{ label: "Cancel", value: "cancel" }, { label: "Restore", value: "ok", danger: true, primary: true }],
+  });
+  if (res.clicked !== "ok") return;
+  const url = res.values.url.trim().replace(/\/+$/, "");
+  const code = normalizeRecoveryCode(res.values.code);
+  if (!isValidRecoveryCode(code)) { toast("That recovery code does not look right"); return; }
+  let data;
+  try {
+    data = await requestRestore(url, code, s.device_id);
+  } catch {
+    await modal({ title: "Restore failed", body: "The server did not accept that recovery code, or it could not be reached. Your current accounts are untouched.", buttons: [{ label: "OK", value: "ok", primary: true }] });
+    return;
+  }
+  const blob = data && data.blob;
+  if (!blob || blob.magic !== "ownauth-vault-v1") {
+    await modal({ title: "Restore failed", body: "The backup on the server is not a valid OwnAuth vault. Nothing was changed on this device.", buttons: [{ label: "OK", value: "ok", primary: true }] });
+    return;
+  }
+  try {
+    const opened = await openVaultEnvelope(blob, res.values.password);
+    envelope = blob;
+    localStorage.setItem(LS_VAULT, JSON.stringify(blob));
+    vaultKey = await deriveKey(res.values.password, base64ToBytes(blob.kdf.salt), blob.kdf.iterations);
+    accounts = opened.accounts;
+    if (data.token) {
+      saveBackupSettings({ ...loadBackupSettings(), url, device_id: data.device_id, token: data.token, enabled: true });
+    }
+    renderBackupStatus();
+    await enterMain();
+    toast(`Restored ${accounts.length} account${accounts.length === 1 ? "" : "s"}`);
+  } catch {
+    await modal({ title: "Restore failed", body: "Wrong password for this backup. Your current accounts are untouched.", buttons: [{ label: "OK", value: "ok", primary: true }] });
+  }
+}
+
+function onBackupToggle() {
+  const s = loadBackupSettings();
+  const on = $("bkp-enabled").checked;
+  if (on && !s.token) {
+    $("bkp-enabled").checked = false;
+    toast("Pair this device with your server first");
+    return;
+  }
+  if (!$("bkp-url").value.trim() && on) {
+    $("bkp-enabled").checked = false;
+    toast("Enter your backup server URL first");
+    return;
+  }
+  s.enabled = on;
+  s.url = $("bkp-url").value.trim().replace(/\/+$/, "") || s.url;
+  saveBackupSettings(s);
+  renderBackupStatus();
+  if (on) queueBackup("toggle");
+  else cancelPendingBackup();
+}
+
 
 /* ---------- clock check (manual, opt-in) ---------- */
 async function runClockCheck() {
@@ -661,11 +800,21 @@ function wire() {
   });
   $("manage-btn").onclick = () => { manageMode = !manageMode; renderList(); };
   $("lock-btn-menu").onclick = lockNow;
-  $("menu-btn").onclick = () => show("view-menu");
+  $("menu-btn").onclick = () => { renderBackupStatus(); show("view-menu"); };
   $("menu-back").onclick = enterMain;
+  $("bkp-enabled").addEventListener("change", onBackupToggle);
+  $("bkp-url").addEventListener("change", () => {
+    const s = loadBackupSettings();
+    s.url = $("bkp-url").value.trim().replace(/\/+$/, "");
+    saveBackupSettings(s);
+  });
+  $("bkp-pair").onclick = onPairDevice;
+  $("bkp-restore-cloud").onclick = onRestoreFromServer;
   $("menu-export-enc").onclick = exportEncrypted;
   $("menu-export-plain").onclick = exportPlaintext;
-  $("menu-clock").onclick = runClockCheck;
+  $("menu-clock").onclick = runClockCheck;  $("bkp-enabled").addEventListener("change", onBackupToggle);
+  $("bkp-pair").onclick = onPairDevice;
+  $("bkp-restore-cloud").onclick = onRestoreFromServer;
   $("menu-import-file").addEventListener("change", (e) => {
     if (e.target.files[0]) importBackupFile(e.target.files[0]);
     e.target.value = "";
@@ -686,6 +835,10 @@ async function boot() {
   wire();
   loadEnvelope();
   showLock();
+  { // catch up on any backup that was queued when the app last closed
+    const s = loadBackupSettings();
+    if (s.enabled && s.url && s.token && localStorage.getItem(LS_VAULT)) queueBackup("boot");
+  }
   if ("serviceWorker" in navigator) {
     try { await navigator.serviceWorker.register("./sw.js"); } catch { /* app still works once cached */ }
   }

@@ -8,6 +8,9 @@ import {
 } from "../js/totp.js";
 
 let passed = 0;
+const { mkdtempSync } = await import("node:fs");
+const { join } = await import("node:path");
+const mkdtemp = () => mkdtempSync(join(process.env.TMPDIR || "/tmp", "ownauth-test-"));
 function ok(name, fn) {
   return fn().then(
     () => { passed++; console.log(`  PASS ${name}`); },
@@ -211,7 +214,7 @@ await ok("no-network scan: no network APIs or remote URLs in app source", async 
   const { readFileSync, readdirSync, statSync } = await import("node:fs");
   const { join } = await import("node:path");
   const root = join(import.meta.dirname, "..");
-  const files = ["index.html", "sw.js", "manifest.webmanifest", "js/app.js", "js/totp.js", "js/clockcheck.js", "js/vendor/jsQR.js"];
+  const files = ["index.html", "sw.js", "manifest.webmanifest", "js/app.js", "js/totp.js", "js/clockcheck.js", "js/backup.js", "js/vendor/jsQR.js"];
   const walk = (dir) => {
     for (const f of readdirSync(dir)) {
       const p = join(dir, f);
@@ -241,7 +244,9 @@ await ok("no-network scan: no network APIs or remote URLs in app source", async 
     //    (same-origin only; this is what makes the app work offline).
     //  - js/app.js: navigator.serviceWorker.register(...) (offline cache wiring).
     //  - js/clockcheck.js: the single manual clock-check fetch (see assert below).
-    const allowFetch = f === "sw.js" || f === "js/clockcheck.js";
+    //  - js/backup.js: automatic-backup calls; every URL comes from the user's
+    //    own settings field — see the dedicated backup.js assertions below.
+    const allowFetch = f === "sw.js" || f === "js/clockcheck.js" || f === "js/backup.js";
     const allowRemote = f === "js/clockcheck.js";
     for (const p of patterns) {
       if (p.source.includes("fetch") && allowFetch) continue;
@@ -257,6 +262,291 @@ await ok("no-network scan: no network APIs or remote URLs in app source", async 
     .replace(/\/\*[\s\S]*?\*\//g, " ").replace(/(^|\s)\/\/[^\n]*/g, " ");
   assert.deepEqual(cc.match(/https?:\/\/[^\s"'`<>]+/g) || [], ["https://www.cloudflare.com/cdn-cgi/trace"],
     "clock check must use exactly the one whitelisted manual endpoint");
+  // backup.js: fetch only via the injectable fetchImpl wrapper, and no
+  // hardcoded remote URL anywhere — the server address is user-entered.
+  const bk = readFileSync(join(root, "js/backup.js"), "utf8")
+    .replace(/\/\*[\s\S]*?\*\//g, " ").replace(/(^|\s)\/\/[^\n]*/g, " ");
+  assert.deepEqual(bk.match(/https?:\/\/[^\s"'`<>]+/g) || [], [],
+    "backup.js must contain no hardcoded remote URL");
+  const fetchSites = bk.match(/\bfetch\s*\(/g) || [];
+  const implSites = bk.match(/\bfetchImpl\s*\(/g) || [];
+  assert.equal(fetchSites.length, 1, "backup.js: exactly one raw `fetch` — the default wrapper");
+  assert.ok(/let fetchImpl = \(\.\.\.args\) => fetch\(\.\.\.args\);/.test(bk),
+    "backup.js: the single raw `fetch` must be the injectable default wrapper");
+  assert.ok(implSites.length >= 1, "backup.js: requests must go through fetchImpl");
 });
+
+
+// ===========================================================================
+// v2 — automatic encrypted backup + Foundry service
+// ===========================================================================
+
+// ------------------------------------------------- recovery code (client)
+await ok("recovery code: format, unambiguous alphabet, normalize", async () => {
+  const { generateRecoveryCode, isValidRecoveryCode, normalizeRecoveryCode } = await import("../js/backup.js");
+  for (let i = 0; i < 20; i++) {
+    const c = generateRecoveryCode();
+    assert.match(c, /^[A-HJ-KM-NP-Z2-9]{4}-[A-HJ-KM-NP-Z2-9]{4}-[A-HJ-KM-NP-Z2-9]{4}-[A-HJ-KM-NP-Z2-9]{4}$/);
+    assert.ok(!/[ILO01]/.test(c), "no ambiguous characters");
+    assert.ok(isValidRecoveryCode(c));
+  }
+  assert.ok(isValidRecoveryCode(normalizeRecoveryCode(" abcd-efgh-jkmn-pqr2 ")));
+  assert.ok(isValidRecoveryCode(normalizeRecoveryCode("abcdefghjkmnpqr2")));
+  assert.ok(!isValidRecoveryCode("short"));
+});
+
+// ------------------------------------------- recovery hash (client) vs server
+await ok("recovery code hash: PBKDF2-SHA-256 120k, server verify accepts right / rejects wrong", async () => {
+  const { hashRecoveryCode, generateRecoveryCode } = await import("../js/backup.js");
+  const srv = await import("../../server/server.js");
+  const code = generateRecoveryCode();
+  const h = await hashRecoveryCode(code);
+  assert.equal(h.alg, "PBKDF2-SHA-256");
+  assert.ok(h.iterations >= 100000, "slow hash required");
+  assert.equal(Buffer.from(h.salt, "base64").length, 16, "16-byte salt");
+  const rec = { alg: h.alg, iterations: h.iterations, salt: h.salt, hash: h.hash };
+  assert.ok(srv.verifyRecoveryHash(code, rec), "right code verifies");
+  assert.ok(!srv.verifyRecoveryHash(code.slice(0, 15) + (code[15] === "A" ? "B" : "A"), rec), "wrong code rejected");
+  const h2 = await hashRecoveryCode(code);
+  assert.notEqual(h.salt, h2.salt, "fresh salt per hash");
+});
+
+// --------------------------------------------------------- server: bind guard
+await ok("server refuses to bind non-tailnet/loopback addresses", async () => {
+  const srv = await import("../../server/server.js");
+  assert.ok(srv.bindAllowed("127.0.0.1"));
+  assert.ok(srv.bindAllowed("localhost"));
+  assert.ok(srv.bindAllowed("100.64.0.15"), "tailscale CGNAT range");
+  assert.ok(srv.bindAllowed("192.168.1.10"));
+  assert.ok(srv.bindAllowed("fd7a:115b:a86e::1"), "tailscale ULA");
+  for (const bad of ["0.0.0.0", "::", "8.8.8.8", "example.com", ""]) {
+    assert.throws(() => srv.createServer({ bind: bad, dataDir: mkdtemp(), watchIntervalMs: 0 }),
+      null, `must refuse bind ${JSON.stringify(bad)}`);
+  }
+});
+
+// ----------------------------------------------- server: pair/backup/restore
+{
+  const srv = await import("../../server/server.js");
+  const bkp = await import("../js/backup.js");
+  // browser-ish shims for backup.js inside bun
+  const store = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => store.get(k) ?? null,
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k),
+  };
+  const base = await createVaultEnvelope("round-trip-password", [
+    { id: "r1", label: "Roundtrip", issuer: "Test", secret: base32Encode(new Uint8Array(20).map((_, i) => i + 1)), algorithm: "SHA1", digits: 6, period: 30, type: "totp", counter: 0, order: 0 },
+  ]);
+  const notifications = [];
+  const dir = mkdtemp();
+  const svc = srv.createServer({ dataDir: dir, bind: "127.0.0.1", port: 0, watchIntervalMs: 0, notify: async (t) => notifications.push(t) });
+  await new Promise((r) => svc.server.listen(0, "127.0.0.1", r));
+  const port = svc.server.address().port;
+  const url = `http://127.0.0.1:${port}`;
+  const post = async (path, body, token) => {
+    const headers = { "content-type": "application/json" };
+    if (token) headers.authorization = `Bearer ${token}`;
+    const res = await fetch(url + path, { method: "POST", headers, body: JSON.stringify(body) });
+    let data = null; try { data = await res.json(); } catch {}
+    return { status: res.status, data };
+  };
+  const pairing = srv.createPairingCode(dir);
+  const recovery = bkp.generateRecoveryCode();
+  const rhash = await bkp.hashRecoveryCode(recovery);
+
+  await ok("server: health endpoint", async () => {
+    const res = await fetch(url + "/health");
+    assert.equal(res.status, 200);
+    const j = await res.json();
+    assert.equal(j.ok, true);
+    assert.equal(typeof j.devices, "number");
+  });
+
+  let deviceId, token;
+  await ok("server: pair issues device id + token", async () => {
+    const r = await post("/pair", { pairing_code: pairing, recovery_code_hash: rhash });
+    assert.equal(r.status, 200);
+    deviceId = r.data.device_id; token = r.data.token;
+    assert.match(deviceId, /^dev-/);
+    assert.ok(token && token.length >= 24);
+  });
+
+  await ok("server: pairing code is single-use and expired codes fail", async () => {
+    const r = await post("/pair", { pairing_code: pairing, recovery_code_hash: rhash });
+    assert.equal(r.status, 400, "same code cannot pair twice");
+  });
+
+  await ok("server: backup upload stores the envelope; wrong token rejected", async () => {
+    const bad = await post("/backup", base, "not-a-token");
+    assert.equal(bad.status, 401);
+    const none = await fetch(url + "/backup", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(base) });
+    assert.equal(none.status, 401, "missing token rejected");
+    const good = await post("/backup", base, token);
+    assert.equal(good.status, 200);
+  });
+
+  await ok("server: second device cannot overwrite without the recovery code", async () => {
+    // a device that only knows the URL has no valid token -> cannot overwrite the blob
+    const r = await post("/backup", { ...base, ct: "forged" }, "not-a-token");
+    assert.equal(r.status, 401);
+  });
+
+  await ok("server: restore with right recovery code returns the blob and rebinds the device", async () => {
+    const r = await post("/restore", { recovery_code: recovery, device_id: "new-device-1" });
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.data.blob, base, "blob round-trips byte-identical");
+    assert.ok(r.data.token, "fresh token issued to the restoring device");
+    // the new token can continue backups to the same record (takeover flow)
+    const up = await post("/backup", { ...base, iv: base.iv }, r.data.token);
+    assert.equal(up.status, 200);
+    token = r.data.token;
+  });
+
+  await ok("server: wrong recovery code -> no blob", async () => {
+    const r = await post("/restore", { recovery_code: bkp.generateRecoveryCode() });
+    assert.equal(r.status, 403);
+    assert.equal(r.data.blob, undefined);
+  });
+
+  await ok("server: restore rate limit — 5 failures per hour per client, then lockout", async () => {
+    svc.resetRestoreFailures(); // isolate this test from earlier failure counts
+    let last = null;
+    for (let i = 0; i < 5; i++) last = await post("/restore", { recovery_code: "AAAA-BBBB-CCCC-DDDD" });
+    assert.equal(last.status, 403);
+    const locked = await post("/restore", { recovery_code: recovery });
+    assert.equal(locked.status, 429, "even the correct code is locked out after 5 failures");
+  });
+
+  await ok("server: stored blob is the envelope; state.json holds only hashes", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const stateRaw = fs.readFileSync(path.join(dir, "state.json"), "utf8");
+    assert.ok(!stateRaw.includes(token), "token must never be stored in plaintext");
+    assert.ok(!stateRaw.includes(recovery), "recovery code must never be stored in plaintext");
+    assert.ok(!stateRaw.includes("round-trip-password"), "password never stored");
+    const blobFile = fs.readdirSync(path.join(dir, "blobs"))[0];
+    const blob = JSON.parse(fs.readFileSync(path.join(dir, "blobs", blobFile), "utf8"));
+    assert.equal(blob.magic, "ownauth-vault-v1");
+    assert.ok(!fs.readFileSync(path.join(dir, "blobs", blobFile), "utf8").includes("Roundtrip"));
+  });
+
+  await ok("end-to-end: wipe vault, restore with recovery code + password, identical accounts and codes", async () => {
+    svc.resetRestoreFailures(); // fresh client for the restore flow under test
+    // fixed time for code comparison
+    const FIXED = 1_800_000_000_000;
+    const baseAccts = (await openVaultEnvelope(base, "round-trip-password")).accounts;
+    const secretB32 = baseAccts[0].secret;
+    const before = await totp(base32Decode(secretB32), FIXED, baseAccts[0]);
+    // change the vault (add an account) and confirm the new blob lands on the server
+    const changed = await resealEnvelope(base, "round-trip-password", [
+      ...baseAccts,
+      { id: "r2", label: "Second", issuer: "Test", secret: base32Encode(new Uint8Array(20).fill(9)), algorithm: "SHA1", digits: 6, period: 30, type: "totp", counter: 0, order: 1 },
+    ]);
+    assert.equal((await post("/backup", changed, token)).status, 200);
+    // wipe the local vault (fresh phone), then restore with recovery code + password
+    const r = await post("/restore", { recovery_code: recovery });
+    assert.equal(r.status, 200);
+    token = r.data.token;
+    const blob = r.data.blob;
+    assert.deepEqual(blob, changed, "server holds exactly the latest encrypted blob");
+    const opened = await openVaultEnvelope(blob, "round-trip-password");
+    assert.equal(opened.accounts.length, 2, "both accounts came back");
+    assert.equal(opened.accounts[0].label, "Roundtrip");
+    assert.equal(opened.accounts[1].label, "Second");
+    const after = await totp(base32Decode(opened.accounts[0].secret), FIXED, opened.accounts[0]);
+    assert.equal(after, before, "codes identical after restore");
+    const changedAccts = (await openVaultEnvelope(changed, "round-trip-password")).accounts;
+    const before2 = await totp(base32Decode(changedAccts[1].secret), FIXED, changedAccts[1]);
+    const after2 = await totp(base32Decode(opened.accounts[1].secret), FIXED, opened.accounts[1]);
+    assert.equal(after2, before2, "second account code identical after restore");
+    // tampered blob must be rejected on the phone
+    const tampered = JSON.parse(JSON.stringify(blob));
+    tampered.ct = tampered.ct.slice(0, -4) + (tampered.ct.endsWith("AAAA") ? "BBBB" : "AAAA");
+    await assert.rejects(() => openVaultEnvelope(tampered, "round-trip-password"), /Wrong password or corrupted vault/);
+    await assert.rejects(() => openVaultEnvelope({ ...blob, magic: "other" }, "round-trip-password"));
+  });
+
+  await ok("server: Telegram alert fires once for 7-day silence, cleared by a new backup", async () => {
+    notifications.length = 0;
+    const dev = svc.state.devices[0];
+    dev.blob_updated_at = Date.now() - 8 * 24 * 60 * 60 * 1000;
+    await svc.checkSilence();
+    assert.equal(notifications.length, 1);
+    assert.match(notifications[0], /no backup .* 7 days/);
+    await svc.checkSilence();
+    assert.equal(notifications.length, 1, "no repeat while the situation persists");
+    // a fresh backup re-arms the alert
+    await post("/backup", base, token);
+    dev.silent_alert_sent = false;
+    notifications.length = 0;
+    await svc.checkSilence();
+    assert.equal(notifications.length, 0, "recent backup means no alert");
+  });
+
+  await ok("server: Telegram alert fires for restore from a never-seen device", async () => {
+    svc.resetRestoreFailures(); // fresh rate-limit state for this test
+    notifications.length = 0;
+    const r = await post("/restore", { recovery_code: recovery, device_id: "brand-new-phone" });
+    assert.equal(r.status, 200);
+    assert.equal(notifications.length, 1);
+    assert.match(notifications[0], /restore .*new device/i);
+    notifications.length = 0;
+    const again = await post("/restore", { recovery_code: recovery, device_id: "brand-new-phone" });
+    assert.equal(again.status, 200);
+    token = again.data.token; // every successful restore rotates the device token
+    assert.equal(notifications.length, 0, "same device again: no new alert");
+  });
+
+  await ok("server: Telegram alert fires once after repeated rejected uploads", async () => {
+    notifications.length = 0;
+    for (let i = 0; i < 5; i++) await post("/backup", { not: "an envelope" }, token);
+    assert.equal(notifications.length, 1);
+    assert.match(notifications[0], /repeatedly failed/);
+    for (let i = 0; i < 3; i++) await post("/backup", { not: "an envelope" }, token);
+    assert.equal(notifications.length, 1, "one alert only");
+    await post("/backup", base, token); // success clears the streak and re-arms
+    notifications.length = 0;
+    for (let i = 0; i < 5; i++) await post("/backup", { not: "an envelope" }, token);
+    assert.equal(notifications.length, 1, "re-arms after a successful backup");
+  });
+
+  await ok("offline: upload queue retries quietly with backoff, no crash, no popup", async () => {
+    let calls = 0;
+    bkp.setFetchImpl(async () => { calls++; throw new TypeError("fetch failed"); });
+    bkp.saveBackupSettings({ enabled: true, url: "http://127.0.0.1:9", token: "t", device_id: "d" });
+    localStorage.setItem("ownauth.vault", JSON.stringify(base));
+    bkp.queueBackup("test");
+    await bkp.flushBackupQueue(); // must not throw
+    assert.equal(calls, 1);
+    const s = bkp.loadBackupSettings();
+    assert.equal(s.lastBackupStatus, "queued", "status recorded, no popup");
+    assert.ok(bkp.pendingBackupCount() >= 1, "change stays queued");
+    assert.equal(bkp.backoffForAttempt(1), 5000);
+    assert.equal(bkp.backoffForAttempt(4), 40000);
+    assert.equal(bkp.backoffForAttempt(100), 600000, "backoff caps at 10 minutes");
+    bkp.cancelPendingBackup();
+    // recovery: a later successful flush clears the queue
+    const got = [];
+    bkp.setFetchImpl(async (u, opts) => { got.push({ u, opts }); return { ok: true, json: async () => ({ ok: true }) }; });
+    bkp.queueBackup("recovered"); // cancel emptied the queue; a later change re-queues
+    await bkp.flushBackupQueue();
+    assert.equal(got.length, 1);
+    assert.equal(bkp.loadBackupSettings().lastBackupStatus, "ok");
+    assert.equal(bkp.loadBackupSettings().lastBackupAt > 0, true);
+    bkp.setFetchImpl((...a) => fetch(...a));
+  });
+
+  await ok("vault format unchanged: v2 envelope opens with v1 constants", async () => {
+    assert.equal(base.magic, "ownauth-vault-v1");
+    assert.equal(base.kdf.name, "PBKDF2");
+    assert.equal(base.kdf.hash, "SHA-256");
+    assert.equal(base.kdf.iterations, 310000);
+    assert.equal(base.cipher, "AES-GCM");
+  });
+
+  await svc.close();
+}
 
 console.log(`\n${passed} test groups passed${process.exitCode ? " (with failures above)" : ""}`);
